@@ -1,0 +1,108 @@
+name: Archi Windows ARM64 (portable)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/archi-arm64.yml'
+      - '.github/scripts/archi-arm64.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: archi-windows-arm64
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-11-arm
+    timeout-minutes: 120
+    env:
+      MAVEN_OPTS: -Xmx4g
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Enable long Git paths
+        run: git config --global core.longpaths true
+
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check out stable Archi 5.12.1 source
+        uses: actions/checkout@v6
+        with:
+          ref: 2e3c4235acce74aeeedba8026b7c721d16b0cf84
+          path: source
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Create diagnostics directory
+        run: New-Item -ItemType Directory -Force build-logs | Out-Null
+
+      - name: Set up native Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: microsoft
+          java-version: '21'
+          architecture: aarch64
+
+      - name: Check runner and Java architecture
+        run: |
+          Write-Host "Runner architecture: $env:RUNNER_ARCH"
+          if ($env:RUNNER_ARCH -ne 'ARM64') { throw 'Expected an ARM64 runner' }
+          $info = & java -XshowSettings:properties -version 2>&1 | Out-String
+          $info | Tee-Object -FilePath build-logs/toolchain.log
+          if ($LASTEXITCODE -ne 0) { throw 'Java failed' }
+          if ($info -notmatch 'os\.arch\s*=\s*aarch64') { throw 'Expected a native ARM64 JVM' }
+          & mvn -version | Tee-Object -FilePath build-logs/toolchain.log -Append
+          if ($LASTEXITCODE -ne 0) { throw 'Maven unavailable' }
+          & python --version
+          if ($LASTEXITCODE -ne 0) { throw 'Python unavailable' }
+
+      - name: Prepare ARM64 source target
+        run: |
+          & python -m py_compile .github/scripts/archi-arm64.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & python .github/scripts/archi-arm64.py prepare
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C source diff --stat
+          git -C source diff | Out-File -Encoding utf8 build-logs/arm64-source.patch
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Compile and package Archi from source
+        working-directory: source
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          $mavenArgs = @('--batch-mode', '--no-transfer-progress', '-e', '-P', 'product', '-Dmaven.test.skip=true', 'clean', 'verify')
+          & mvn @mavenArgs 2>&1 | Tee-Object -FilePath ../build-logs/maven.log
+          $result = $LASTEXITCODE
+          if ($result -ne 0) { exit $result }
+
+      - name: Verify native binaries, bundle Java, and test the delivered ZIP
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          & python .github/scripts/archi-arm64.py package 2>&1 | Tee-Object -FilePath build-logs/binary-check.log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload self-contained distribution
+        uses: actions/upload-artifact@v4
+        with:
+          name: Archi-5.12.1-windows-arm64-with-jre
+          path: arm64-artifact/*.zip
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload diagnostics even on failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: archi-arm64-diagnostics
+          path: build-logs/
+          if-no-files-found: warn
+          retention-days: 7
